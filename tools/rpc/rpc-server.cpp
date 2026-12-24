@@ -10,6 +10,7 @@
 #endif
 #include <algorithm>
 #include <clocale>
+#include <cstdint>
 #include <filesystem>
 #include <regex>
 #include <stdio.h>
@@ -81,7 +82,29 @@ struct rpc_server_params {
     bool                     use_cache   = false;
     int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
     std::vector<std::string> devices;
+    std::vector<size_t>      max_mem;
 };
+
+static bool parse_mem_mib(const std::string & token, size_t & out_bytes) {
+    if (token.empty()) {
+        return false;
+    }
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t max_mib = SIZE_MAX / mib;
+    size_t val_mib = 0;
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const size_t digit = (size_t) (ch - '0');
+        if (val_mib > (max_mib - digit) / 10) {
+            return false;
+        }
+        val_mib = val_mib * 10 + digit;
+    }
+    out_bytes = val_mib * mib;
+    return true;
+}
 
 static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "Usage: %s [options]\n\n", argv[0]);
@@ -89,6 +112,7 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "  -h, --help                       show this help message and exit\n");
     fprintf(stderr, "  -t, --threads N                  number of threads for the CPU device (default: %d)\n", params.n_threads);
     fprintf(stderr, "  -d, --device <dev1,dev2,...>     comma-separated list of devices\n");
+    fprintf(stderr, "  -m, --mem <MiB[,MiB,...]>        max memory per device in MiB (0 = uncapped)\n");
     fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
@@ -128,6 +152,28 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params & 
                     fprintf(stderr, "error: invalid device: %s\n", iter->str().c_str());
                     return false;
                 }
+            }
+        } else if (arg == "-m" || arg == "--mem") {
+            if (++i >= argc) {
+                fprintf(stderr, "error: missing argument for %s\n", arg.c_str());
+                return false;
+            }
+            const std::string mem_str = argv[i];
+            params.max_mem.clear();
+            size_t pos = 0;
+            while (true) {
+                const size_t comma = mem_str.find(',', pos);
+                const std::string token = comma == std::string::npos ? mem_str.substr(pos) : mem_str.substr(pos, comma - pos);
+                size_t limit_bytes = 0;
+                if (!parse_mem_mib(token, limit_bytes)) {
+                    fprintf(stderr, "error: invalid memory limit: '%s'\n", token.c_str());
+                    return false;
+                }
+                params.max_mem.push_back(limit_bytes);
+                if (comma == std::string::npos) {
+                    break;
+                }
+                pos = comma + 1;
             }
         } else if (arg == "-p" || arg == "--port") {
             if (++i >= argc) {
@@ -220,6 +266,20 @@ int main(int argc, char * argv[]) {
         fprintf(stderr, "No devices found\n");
         return 1;
     }
+
+    std::vector<size_t> max_mem;
+    if (!params.max_mem.empty()) {
+        if (params.max_mem.size() == 1) {
+            max_mem.assign(devices.size(), params.max_mem[0]);
+        } else if (params.max_mem.size() == devices.size()) {
+            max_mem = params.max_mem;
+        } else {
+            fprintf(stderr, "error: number of memory limits (%zu) does not match number of devices (%zu)\n",
+                    params.max_mem.size(), devices.size());
+            return 1;
+        }
+    }
+
     std::string endpoint = params.host + ":" + std::to_string(params.port);
     const char * cache_dir = nullptr;
     std::string cache_dir_str;
@@ -241,12 +301,20 @@ int main(int argc, char * argv[]) {
         return 1;
     }
 
-    auto start_server_fn = (decltype(ggml_backend_rpc_start_server)*) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_start_server");
-    if (!start_server_fn) {
-        fprintf(stderr, "Failed to obtain RPC backend start server function\n");
-        return 1;
+    if (!max_mem.empty()) {
+        auto start_server_ex_fn = (decltype(ggml_backend_rpc_start_server_ex)*) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_start_server_ex");
+        if (!start_server_ex_fn) {
+            fprintf(stderr, "Failed to obtain RPC backend start server function\n");
+            return 1;
+        }
+        start_server_ex_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data(), max_mem.data());
+    } else {
+        auto start_server_fn = (decltype(ggml_backend_rpc_start_server)*) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_start_server");
+        if (!start_server_fn) {
+            fprintf(stderr, "Failed to obtain RPC backend start server function\n");
+            return 1;
+        }
+        start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data());
     }
-
-    start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data());
     return 0;
 }

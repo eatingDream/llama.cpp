@@ -1617,8 +1617,10 @@ static bool rpc_check_node(const ggml_tensor * node) {
 
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
+    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir, std::vector<size_t> max_mem)
+        : backends(std::move(all_backends)), cache_dir(cache_dir), max_mem(std::move(max_mem)) {
+        GGML_ASSERT(this->max_mem.size() == backends.size());
+        used_mem.assign(backends.size(), 0);
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         ggml_init_params params {
@@ -1706,9 +1708,16 @@ private:
         ggml_backend_comm_allreduce_tensor_t allreduce_fn    = nullptr;
     };
 
+    struct buffer_info {
+        uint32_t dev_id;
+        size_t   size;
+    };
+
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
-    std::unordered_set<ggml_backend_buffer_t> buffers;
+    std::vector<size_t> max_mem;
+    std::vector<size_t> used_mem;
+    std::unordered_map<ggml_backend_buffer_t, buffer_info> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
     std::vector<comm_state> comm_states;
@@ -1877,19 +1886,45 @@ bool rpc_server::alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_
     if (dev_id >= backends.size()) {
         return false;
     }
-    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends[dev_id]);
-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, request.size);
     response.remote_ptr = 0;
     response.remote_size = 0;
+    if (request.size != (size_t) request.size) {
+        LOG_WARN("[%s] device: %u, size: %" PRIu64 " -> failed\n", __func__, dev_id, request.size);
+        return true;
+    }
+    const size_t req_size = (size_t) request.size;
+    const size_t limit = max_mem[dev_id];
+    if (limit > 0) {
+        const size_t remaining = limit > used_mem[dev_id] ? limit - used_mem[dev_id] : 0;
+        if (req_size > remaining) {
+            LOG_WARN("[%s] device: %u, size: %s exceeds memory limit (used: %s, limit: %s)\n",
+                     __func__, dev_id, rpc_log_format_size(req_size).c_str(),
+                     rpc_log_format_size(used_mem[dev_id]).c_str(), rpc_log_format_size(limit).c_str());
+            return true;
+        }
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends[dev_id]);
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, req_size);
     if (buffer != nullptr) {
+        if (limit > 0) {
+            const size_t remaining = limit > used_mem[dev_id] ? limit - used_mem[dev_id] : 0;
+            if (buffer->size > remaining) {
+                LOG_WARN("[%s] device: %u, allocated size: %s exceeds memory limit (used: %s, limit: %s)\n",
+                         __func__, dev_id, rpc_log_format_size(buffer->size).c_str(),
+                         rpc_log_format_size(used_mem[dev_id]).c_str(), rpc_log_format_size(limit).c_str());
+                ggml_backend_buffer_free(buffer);
+                return true;
+            }
+        }
         response.remote_ptr = reinterpret_cast<uint64_t>(buffer);
         response.remote_size = buffer->size;
         LOG_DBG("[%s] device: %u, size: %s -> remote_ptr: 0x%" PRIx64 ", remote_size: %s\n",
-                __func__, dev_id, rpc_log_format_size(request.size).c_str(), response.remote_ptr,
+                __func__, dev_id, rpc_log_format_size(req_size).c_str(), response.remote_ptr,
                 rpc_log_format_size(response.remote_size).c_str());
-        buffers.insert(buffer);
+        buffers.emplace(buffer, buffer_info { dev_id, buffer->size });
+        used_mem[dev_id] += buffer->size;
     } else {
-        LOG_WARN("[%s] device: %u, size: %s -> failed\n", __func__, dev_id, rpc_log_format_size(request.size).c_str());
+        LOG_WARN("[%s] device: %u, size: %s -> failed\n", __func__, dev_id, rpc_log_format_size(req_size).c_str());
     }
     return true;
 }
@@ -1933,11 +1968,14 @@ bool rpc_server::buffer_get_base(const rpc_msg_buffer_get_base_req & request, rp
 bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
     sync_all_backends();
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, request.remote_ptr);
-    ggml_backend_buffer_t buffer = find_buffer(request.remote_ptr);
-    if (buffer == nullptr) {
+    auto it = buffers.find(reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr));
+    if (it == buffers.end()) {
         LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
+    ggml_backend_buffer_t buffer = it->first;
+    const uint32_t dev_id = it->second.dev_id;
+    const size_t size = it->second.size;
     // Discard all cached graphs to avoid use-after-free in graph_recompute,
     // since their nodes may hold pointers to the buffer being freed. The client
     // will have to re-serialize its graphs from now on.
@@ -1946,8 +1984,9 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
     for (auto & sgs : stored_graphs) {
         sgs.clear();
     }
+    buffers.erase(it);
+    used_mem[dev_id] = used_mem[dev_id] >= size ? used_mem[dev_id] - size : 0;
     ggml_backend_buffer_free(buffer);
-    buffers.erase(buffer);
     return true;
 }
 
@@ -2732,6 +2771,12 @@ bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request
     size_t free, total;
     ggml_backend_dev_t dev = ggml_backend_get_device(backends[dev_id]);
     ggml_backend_dev_memory(dev, &free, &total);
+    const size_t limit = max_mem[dev_id];
+    if (limit > 0) {
+        const size_t remaining = limit > used_mem[dev_id] ? limit - used_mem[dev_id] : 0;
+        total = std::min(total, limit);
+        free  = std::min(free, remaining);
+    }
     response.free_mem = free;
     response.total_mem = total;
     LOG_DBG2("[%s] device: %u, free: %s, total: %s\n", __func__, dev_id,
@@ -2748,9 +2793,11 @@ rpc_server::~rpc_server() {
     for (uint32_t dev_id = 0; dev_id < comm_states.size(); dev_id++) {
         comm_free_device(dev_id);
     }
-    for (auto buffer : buffers) {
-        ggml_backend_buffer_free(buffer);
+    for (const auto & entry : buffers) {
+        ggml_backend_buffer_free(entry.first);
     }
+    buffers.clear();
+    std::fill(used_mem.begin(), used_mem.end(), 0);
 }
 
 template <typename T>
@@ -2780,8 +2827,8 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
 }
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+                             const std::vector<size_t> & max_mem, socket_ptr sock) {
+    rpc_server server(backends, cache_dir, max_mem);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -2886,11 +2933,16 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
     }
 }
 
-void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
-                                   size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
+void ggml_backend_rpc_start_server_ex(const char * endpoint, const char * cache_dir,
+                                      size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices,
+                                      const size_t * max_mem) {
     if (n_devices == 0 || devices == nullptr) {
-        LOG_ERROR("Invalid arguments to ggml_backend_rpc_start_server\n");
+        LOG_ERROR("Invalid arguments to ggml_backend_rpc_start_server_ex\n");
         return;
+    }
+    std::vector<size_t> device_max_mem(n_devices, 0);
+    if (max_mem != nullptr) {
+        device_max_mem.assign(max_mem, max_mem + n_devices);
     }
     std::vector<ggml_backend_t> backends;
     LOG_INFO("Starting RPC server v%d.%d.%d\n",
@@ -2904,8 +2956,13 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         auto dev = devices[i];
         size_t free, total;
         ggml_backend_dev_memory(dev, &free, &total);
-        LOG_INFO("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
-                 total / 1024 / 1024, free / 1024 / 1024);
+        if (device_max_mem[i] > 0) {
+            LOG_INFO("  %s: %s (%zu MiB, %zu MiB free, limit: %zu MiB)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                     total / 1024 / 1024, free / 1024 / 1024, device_max_mem[i] / 1024 / 1024);
+        } else {
+            LOG_INFO("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                     total / 1024 / 1024, free / 1024 / 1024);
+        }
         auto backend = ggml_backend_dev_init(dev, nullptr);
         if (!backend) {
             LOG_ERROR("Failed to create backend for device %s\n", dev->iface.get_name(dev));
@@ -2948,13 +3005,18 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
             return;
         }
         LOG_INFO("Accepted client connection\n");
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, device_max_mem, client_socket);
         LOG_INFO("Client connection closed\n");
     }
     rpc_transport_shutdown();
     for (auto backend : backends) {
         ggml_backend_free(backend);
     }
+}
+
+void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
+                                   size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
+    ggml_backend_rpc_start_server_ex(endpoint, cache_dir, n_threads, n_devices, devices, nullptr);
 }
 
 static const char * ggml_backend_rpc_device_get_name(ggml_backend_dev_t dev) {
@@ -3291,6 +3353,9 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_start_server_ex") == 0) {
+        return (void *)ggml_backend_rpc_start_server_ex;
     }
     if (std::strcmp(name, "ggml_backend_dev_graph_preprocess") == 0) {
         return (void *)ggml_backend_rpc_device_graph_preprocess;

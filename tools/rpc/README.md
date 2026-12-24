@@ -71,6 +71,12 @@ $ CUDA_VISIBLE_DEVICES=0 bin/ggml-rpc-server -p 50052
 $ bin/ggml-rpc-server --device CUDA0 -p 50052
 ```
 
+You can cap the memory exposed and allocatable per device (in MiB) with the `-m` / `--mem` option. Pass a single value to apply to all exposed devices, or a comma-separated list matching the number of exposed devices (`0` leaves a device uncapped):
+```bash
+$ bin/ggml-rpc-server --device CUDA0 --mem 14336 -p 50052
+$ bin/ggml-rpc-server --device CUDA0,CUDA1 --mem 0,8192 -p 50052
+```
+
 ### Main host
 
 On the main host build `llama.cpp` with the backends for the local devices and add `-DGGML_RPC=ON` to the build options.

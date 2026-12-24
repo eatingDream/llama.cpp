@@ -4,14 +4,17 @@
 #include "ggml-rpc.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstring>
 
 int main(int argc, char ** argv) {
-    GGML_ASSERT(argc == 3);
+    GGML_ASSERT(argc == 5);
     ggml_backend_load_all();
 
     const char * endpoint_a = argv[1];
     const char * endpoint_b = argv[2];
+    const char * endpoint_c = argv[3];
+    const char * endpoint_d = argv[4];
 
     ggml_backend_t backend_a = ggml_backend_rpc_init(endpoint_a, 0);
     ggml_backend_t backend_b = ggml_backend_rpc_init(endpoint_b, 0);
@@ -196,6 +199,125 @@ int main(int argc, char ** argv) {
 
         ggml_backend_buffer_free(buffer_graph);
         ggml_free(ctx_graph);
+    }
+
+    // Per-device memory caps: server C runs two devices with --mem 0,64 and server D runs two devices with --mem 32.
+    {
+        constexpr size_t mib = 1024 * 1024;
+        constexpr size_t cap_c1 = 64 * mib;
+        constexpr size_t cap_d  = 32 * mib;
+
+        ggml_backend_t backend_c0 = ggml_backend_rpc_init(endpoint_c, 0);
+        ggml_backend_t backend_c1 = ggml_backend_rpc_init(endpoint_c, 1);
+        GGML_ASSERT(backend_c0 != nullptr);
+        GGML_ASSERT(backend_c1 != nullptr);
+
+        size_t free_c0 = 0, total_c0 = 0;
+        size_t free_c1 = 0, total_c1 = 0;
+        ggml_backend_rpc_get_device_memory(endpoint_c, 0, &free_c0, &total_c0);
+        ggml_backend_rpc_get_device_memory(endpoint_c, 1, &free_c1, &total_c1);
+
+        GGML_ASSERT(total_c0 > 0);
+        GGML_ASSERT(total_c1 == std::min(total_c0, cap_c1));
+        GGML_ASSERT(free_c1 <= total_c1);
+
+        if (free_c0 >= cap_c1) {
+            GGML_ASSERT(total_c1 == cap_c1);
+            GGML_ASSERT(free_c1 == cap_c1);
+
+            ggml_backend_buffer_type_t buft_c1 = ggml_backend_rpc_buffer_type(endpoint_c, 1);
+            GGML_ASSERT(buft_c1 != nullptr);
+
+            // Allocation within cap succeeds and reduces reported free memory.
+            ggml_backend_buffer_t buf1 = ggml_backend_buft_alloc_buffer(buft_c1, 24 * mib);
+            GGML_ASSERT(buf1 != nullptr);
+            const size_t buf1_size = ggml_backend_buffer_get_size(buf1);
+
+            size_t free_after_1 = 0, total_after_1 = 0;
+            ggml_backend_rpc_get_device_memory(endpoint_c, 1, &free_after_1, &total_after_1);
+            GGML_ASSERT(total_after_1 == cap_c1);
+            GGML_ASSERT(free_after_1 <= cap_c1 - buf1_size);
+
+            // Allocation exceeding remaining cap fails cleanly without breaking the server connection.
+            ggml_backend_buffer_t buf_over = ggml_backend_buft_alloc_buffer(buft_c1, 48 * mib);
+            GGML_ASSERT(buf_over == nullptr);
+
+            // Reported memory and subsequent in-cap allocations remain healthy after a rejected alloc.
+            size_t free_after_over = 0, total_after_over = 0;
+            ggml_backend_rpc_get_device_memory(endpoint_c, 1, &free_after_over, &total_after_over);
+            GGML_ASSERT(total_after_over == cap_c1);
+            GGML_ASSERT(free_after_over <= cap_c1 - buf1_size);
+
+            ggml_backend_buffer_t buf2 = ggml_backend_buft_alloc_buffer(buft_c1, 16 * mib);
+            GGML_ASSERT(buf2 != nullptr);
+            const size_t buf2_size = ggml_backend_buffer_get_size(buf2);
+
+            size_t free_after_2 = 0, total_after_2 = 0;
+            ggml_backend_rpc_get_device_memory(endpoint_c, 1, &free_after_2, &total_after_2);
+            GGML_ASSERT(free_after_2 <= cap_c1 - buf1_size - buf2_size);
+
+            // Freeing buffers restores free memory so the previously rejected allocation now succeeds.
+            ggml_backend_buffer_free(buf2);
+            ggml_backend_buffer_free(buf1);
+
+            size_t free_after_free = 0, total_after_free = 0;
+            ggml_backend_rpc_get_device_memory(endpoint_c, 1, &free_after_free, &total_after_free);
+            GGML_ASSERT(total_after_free == cap_c1);
+            GGML_ASSERT(free_after_free > free_after_1);
+
+            ggml_backend_buffer_t buf3 = ggml_backend_buft_alloc_buffer(buft_c1, 48 * mib);
+            GGML_ASSERT(buf3 != nullptr);
+            ggml_backend_buffer_free(buf3);
+
+            // A single request larger than the total cap fails cleanly and leaves the device usable.
+            GGML_ASSERT(ggml_backend_buft_alloc_buffer(buft_c1, cap_c1 + mib) == nullptr);
+            ggml_context * ctx_c1 = ggml_init(params);
+            ggml_tensor * t_c1 = ggml_new_tensor_1d(ctx_c1, GGML_TYPE_F32, 4);
+            ggml_backend_buffer_t buf_small = ggml_backend_alloc_ctx_tensors(ctx_c1, backend_c1);
+            GGML_ASSERT(buf_small != nullptr);
+            const float in[4] = { 2.0f, 4.0f, 6.0f, 8.0f };
+            float out[4] = {};
+            ggml_backend_tensor_set(t_c1, in, 0, sizeof(in));
+            ggml_backend_tensor_get(t_c1, out, 0, sizeof(out));
+            GGML_ASSERT(memcmp(in, out, sizeof(in)) == 0);
+            ggml_backend_buffer_free(buf_small);
+            ggml_free(ctx_c1);
+
+            // Uncapped device 0 on the same server can still allocate above device 1's cap.
+            if (free_c0 >= cap_c1 + mib) {
+                ggml_backend_buffer_type_t buft_c0 = ggml_backend_rpc_buffer_type(endpoint_c, 0);
+                ggml_backend_buffer_t buf_uncapped = ggml_backend_buft_alloc_buffer(buft_c0, cap_c1 + mib);
+                GGML_ASSERT(buf_uncapped != nullptr);
+                ggml_backend_buffer_free(buf_uncapped);
+            }
+        }
+
+        // Single-value --mem 32 applies to every exposed device on server D.
+        ggml_backend_t backend_d0 = ggml_backend_rpc_init(endpoint_d, 0);
+        ggml_backend_t backend_d1 = ggml_backend_rpc_init(endpoint_d, 1);
+        GGML_ASSERT(backend_d0 != nullptr);
+        GGML_ASSERT(backend_d1 != nullptr);
+
+        size_t free_d0 = 0, total_d0 = 0;
+        size_t free_d1 = 0, total_d1 = 0;
+        ggml_backend_rpc_get_device_memory(endpoint_d, 0, &free_d0, &total_d0);
+        ggml_backend_rpc_get_device_memory(endpoint_d, 1, &free_d1, &total_d1);
+        GGML_ASSERT(total_d0 == std::min(total_c0, cap_d));
+        GGML_ASSERT(total_d1 == std::min(total_c0, cap_d));
+        GGML_ASSERT(free_d0 <= total_d0);
+        GGML_ASSERT(free_d1 <= total_d1);
+
+        if (free_c0 >= cap_d) {
+            ggml_backend_buffer_type_t buft_d0 = ggml_backend_rpc_buffer_type(endpoint_d, 0);
+            ggml_backend_buffer_type_t buft_d1 = ggml_backend_rpc_buffer_type(endpoint_d, 1);
+            GGML_ASSERT(ggml_backend_buft_alloc_buffer(buft_d0, cap_d + mib) == nullptr);
+            GGML_ASSERT(ggml_backend_buft_alloc_buffer(buft_d1, cap_d + mib) == nullptr);
+        }
+
+        ggml_backend_free(backend_d1);
+        ggml_backend_free(backend_d0);
+        ggml_backend_free(backend_c1);
+        ggml_backend_free(backend_c0);
     }
 
     ggml_free(ctx);

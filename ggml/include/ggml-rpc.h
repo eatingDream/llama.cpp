@@ -32,6 +32,15 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
         size_t n_devices,
         ggml_backend_dev_t * devices);
 
+// max_mem is an optional array of n_devices memory limits in bytes (0 = uncapped, NULL = all uncapped)
+GGML_BACKEND_API void ggml_backend_rpc_start_server_ex(
+        const char * endpoint,
+        const char * cache_dir,
+        size_t n_threads,
+        size_t n_devices,
+        ggml_backend_dev_t * devices,
+        const size_t * max_mem);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
 
